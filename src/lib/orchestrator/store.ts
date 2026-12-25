@@ -113,6 +113,7 @@ export interface UpdateConversationInput {
   status?: ConversationStatus;
   owner?: ConversationOwner;
   language?: Language;
+  reminderCount?: number;
   reminderDueAt?: Date | null;
   handoverDueAt?: Date | null;
   firstMessagedAt?: Date | null;
@@ -162,7 +163,12 @@ export interface OrchestratorStore {
   ): Promise<ShipmentRecord>;
 
   findConversationById(id: string): Promise<ConversationRecord | null>;
+  findConversationByAccessToken(
+    accessToken: string,
+  ): Promise<ConversationRecord | null>;
   findConversationByNdrId(ndrId: string): Promise<ConversationRecord | null>;
+  listConversationsDueForReminder(now: Date): Promise<ConversationRecord[]>;
+  listConversationsDueForHandover(now: Date): Promise<ConversationRecord[]>;
   createConversation(input: {
     shipmentId: string;
     awb: string;
@@ -258,10 +264,43 @@ export class PrismaOrchestratorStore implements OrchestratorStore {
     return this.prisma.conversation.findUnique({ where: { id } });
   }
 
+  async findConversationByAccessToken(
+    accessToken: string,
+  ): Promise<ConversationRecord | null> {
+    return this.prisma.conversation.findUnique({ where: { accessToken } });
+  }
+
   async findConversationByNdrId(
     ndrId: string,
   ): Promise<ConversationRecord | null> {
     return this.prisma.conversation.findUnique({ where: { ndrId } });
+  }
+
+  async listConversationsDueForReminder(
+    now: Date,
+  ): Promise<ConversationRecord[]> {
+    return this.prisma.conversation.findMany({
+      where: {
+        owner: "BOT",
+        reminderCount: 0,
+        status: { in: ["ACTIVE", "AWAITING_CONFIRMATION"] },
+        reminderDueAt: { lte: now },
+      },
+      orderBy: { reminderDueAt: "asc" },
+    });
+  }
+
+  async listConversationsDueForHandover(
+    now: Date,
+  ): Promise<ConversationRecord[]> {
+    return this.prisma.conversation.findMany({
+      where: {
+        owner: "BOT",
+        status: "REMINDED",
+        handoverDueAt: { lte: now },
+      },
+      orderBy: { handoverDueAt: "asc" },
+    });
   }
 
   async createConversation(input: {
@@ -274,11 +313,13 @@ export class PrismaOrchestratorStore implements OrchestratorStore {
     pendingActionJson?: AgentConversationState | null;
     tmsApiKeyEnc?: string | null;
   }): Promise<ConversationRecord> {
+    const accessToken = crypto.randomBytes(24).toString("base64url");
     return this.prisma.conversation.create({
       data: {
         shipmentId: input.shipmentId,
         awb: input.awb,
         ndrId: input.ndrId,
+        accessToken,
         status: input.status,
         owner: input.owner,
         language: input.language,
@@ -458,6 +499,15 @@ export class InMemoryOrchestratorStore implements OrchestratorStore {
     return c ? { ...c } : null;
   }
 
+  async findConversationByAccessToken(
+    accessToken: string,
+  ): Promise<ConversationRecord | null> {
+    for (const c of this.conversations.values()) {
+      if (c.accessToken === accessToken) return { ...c };
+    }
+    return null;
+  }
+
   async findConversationByNdrId(
     ndrId: string,
   ): Promise<ConversationRecord | null> {
@@ -465,6 +515,35 @@ export class InMemoryOrchestratorStore implements OrchestratorStore {
       if (c.ndrId === ndrId) return { ...c };
     }
     return null;
+  }
+
+  async listConversationsDueForReminder(
+    now: Date,
+  ): Promise<ConversationRecord[]> {
+    return [...this.conversations.values()]
+      .filter(
+        (c) =>
+          c.owner === "BOT" &&
+          c.reminderCount === 0 &&
+          (c.status === "ACTIVE" || c.status === "AWAITING_CONFIRMATION") &&
+          c.reminderDueAt !== null &&
+          c.reminderDueAt.getTime() <= now.getTime(),
+      )
+      .map((c) => ({ ...c }));
+  }
+
+  async listConversationsDueForHandover(
+    now: Date,
+  ): Promise<ConversationRecord[]> {
+    return [...this.conversations.values()]
+      .filter(
+        (c) =>
+          c.owner === "BOT" &&
+          c.status === "REMINDED" &&
+          c.handoverDueAt !== null &&
+          c.handoverDueAt.getTime() <= now.getTime(),
+      )
+      .map((c) => ({ ...c }));
   }
 
   async createConversation(input: {
@@ -482,7 +561,7 @@ export class InMemoryOrchestratorStore implements OrchestratorStore {
       shipmentId: input.shipmentId,
       awb: input.awb,
       ndrId: input.ndrId,
-      accessToken: `tok_${crypto.randomUUID()}`,
+      accessToken: crypto.randomBytes(24).toString("base64url"),
       status: input.status,
       owner: input.owner,
       language: input.language,

@@ -50,10 +50,24 @@ export interface OrchestratorOptions {
 export interface StartConversationResult {
   conversation_id: string;
   messages: Array<{ text: string }>;
+  alreadyExisted?: boolean;
+  suppressedOptOut?: boolean;
 }
 
 export interface HandleMessageResult {
   messages: Array<{ text: string }>;
+}
+
+export interface PollOpenNdrsResult {
+  polledCount: number;
+  startedCount: number;
+  skippedExistingCount: number;
+  suppressedOptOutCount: number;
+}
+
+export interface ReminderHandoverResult {
+  remindersSent: number;
+  handedOver: number;
 }
 
 function toAgentState(raw: unknown): AgentConversationState {
@@ -224,12 +238,14 @@ export class NdrOrchestrator {
         });
       }
       const existingMessages = await this.store.listMessages(conversation.id);
-      if (existingMessages.length > 0) {
+      if (existingMessages.length > 0 || conversation.status === "OPTED_OUT") {
         return {
           conversation_id: conversation.id,
           messages: existingMessages
             .filter((m) => m.role === "BOT" || m.role === "AGENT")
             .map((m) => ({ text: m.content })),
+          alreadyExisted: true,
+          suppressedOptOut: conversation.status === "OPTED_OUT",
         };
       }
     } else {
@@ -260,6 +276,8 @@ export class NdrOrchestrator {
         return {
           conversation_id: conversation.id,
           messages: [],
+          alreadyExisted: false,
+          suppressedOptOut: true,
         };
       }
     }
@@ -354,8 +372,6 @@ export class NdrOrchestrator {
       );
     }
 
-    const apiKey = this.resolveConversationApiKey(conversation.tmsApiKeyEnc);
-    const tms = this.createTmsClientForKey(apiKey);
     const rawText = params.text;
     const maskedText = maskForLlmAndLogs(rawText);
 
@@ -407,6 +423,18 @@ export class NdrOrchestrator {
       }
       return { messages: [] };
     }
+
+    // 2b. Human takeover guard: when a human agent owns the conversation, STOP the bot.
+    // The customer's message is already persisted above so the agent sees it live.
+    if (conversation.owner === "HUMAN") {
+      await this.store.updateConversation(conversation.id, {
+        lastCustomerMessageAt: now,
+      });
+      return { messages: [] };
+    }
+
+    const apiKey = this.resolveConversationApiKey(conversation.tmsApiKeyEnc);
+    const tms = this.createTmsClientForKey(apiKey);
 
     // 3. Run deterministic state machine (with live TMS pincode serviceability check).
     let pincodeCheckFailed = false;
@@ -720,12 +748,15 @@ export class NdrOrchestrator {
         turn.nextStatus === "CLOSED_POLITELY" || turn.nextStatus === "RESOLVED"
           ? now
           : conversation.closedAt,
-      reminderDueAt: isTerminal
-        ? null
-        : new Date(now.getTime() + this.reminderDelayMs),
+      reminderDueAt:
+        isTerminal || conversation.reminderCount > 0
+          ? null
+          : new Date(now.getTime() + this.reminderDelayMs),
       handoverDueAt: isTerminal
         ? null
-        : new Date(now.getTime() + this.reminderDelayMs + this.handoverDelayMs),
+        : conversation.reminderCount > 0
+          ? new Date(now.getTime() + this.handoverDelayMs)
+          : new Date(now.getTime() + this.reminderDelayMs + this.handoverDelayMs),
       pendingActionJson: turn.nextState,
       llmCostMicroInrIncrement,
     });
@@ -787,6 +818,209 @@ export class NdrOrchestrator {
     }
 
     return { messages: [] };
+  }
+
+  /**
+   * Polls all open NDRs from the TMS and starts one conversation per ndr_id.
+   * Deduplicates cleanly against conversations already created by polling or webhook.
+   */
+  async pollOpenNdrs(params?: {
+    tmsApiKey?: string;
+  }): Promise<PollOpenNdrsResult> {
+    const apiKey = (params?.tmsApiKey ?? this.defaultTmsApiKey ?? "").trim();
+    if (!apiKey) {
+      throw new OrchestratorConfigError("TMS_API_KEY is required for polling");
+    }
+
+    const tms = this.createTmsClientForKey(apiKey);
+    const events = await tms.listNdrs({ status: "open" });
+
+    let startedCount = 0;
+    let skippedExistingCount = 0;
+    let suppressedOptOutCount = 0;
+
+    for (const ndr of events) {
+      const existing = await this.store.findConversationByNdrId(ndr.ndr_id);
+      if (existing) {
+        skippedExistingCount += 1;
+        continue;
+      }
+
+      const res = await this.startConversationFromNdr({
+        ndr,
+        source: "TMS_POLL",
+      });
+      if (res.suppressedOptOut) {
+        suppressedOptOutCount += 1;
+      } else if (!res.alreadyExisted) {
+        startedCount += 1;
+      } else {
+        skippedExistingCount += 1;
+      }
+    }
+
+    return {
+      polledCount: events.length,
+      startedCount,
+      skippedExistingCount,
+      suppressedOptOutCount,
+    };
+  }
+
+  /**
+   * Sends at most ONE reminder after 1 hour of customer silence,
+   * and hands over to the ops desk after another hour of silence.
+   */
+  async processRemindersAndHandovers(): Promise<ReminderHandoverResult> {
+    const now = this.now();
+    let remindersSent = 0;
+    let handedOver = 0;
+
+    // 1. Due for 1-hour reminder
+    const dueReminders = await this.store.listConversationsDueForReminder(now);
+    for (const conv of dueReminders) {
+      const shipment = await this.store.findShipmentById(conv.shipmentId);
+      if (shipment && (await this.store.isOptedOut(shipment.customerPhoneHash))) {
+        await this.store.updateConversation(conv.id, {
+          status: "OPTED_OUT",
+          reminderDueAt: null,
+          handoverDueAt: null,
+          closedAt: now,
+        });
+        continue;
+      }
+
+      const reminderText = STATIC_TEMPLATES.reminder[conv.language];
+      const nextHandoverDueAt = new Date(now.getTime() + this.handoverDelayMs);
+
+      await this.store.updateConversation(conv.id, {
+        status: "REMINDED",
+        reminderCount: 1,
+        reminderDueAt: null,
+        handoverDueAt: nextHandoverDueAt,
+        lastBotMessageAt: now,
+      });
+
+      await this.store.createEvent({
+        shipmentId: conv.shipmentId,
+        conversationId: conv.id,
+        source: "ORCHESTRATOR",
+        eventType: "conversation.status_changed",
+        payloadJson: {
+          from: conv.status,
+          to: "REMINDED",
+          reason: "silence_reminder_1h",
+        },
+      });
+
+      const msg = await this.store.createMessage({
+        conversationId: conv.id,
+        role: "BOT",
+        content: reminderText,
+        redactedContent: maskForLlmAndLogs(reminderText),
+        language: conv.language,
+        intent: "reminder",
+        metadataJson: { templateKey: "reminder.1h" },
+      });
+
+      await this.store.createEvent({
+        shipmentId: conv.shipmentId,
+        conversationId: conv.id,
+        source: "CHAT",
+        eventType: "message.sent",
+        payloadJson: {
+          messageId: msg.id,
+          role: "BOT",
+          language: conv.language,
+          templateKey: "reminder.1h",
+          redactedText: msg.redactedContent,
+        },
+      });
+
+      remindersSent += 1;
+    }
+
+    // 2. Due for handover after another hour of silence
+    const dueHandovers = await this.store.listConversationsDueForHandover(now);
+    for (const conv of dueHandovers) {
+      const handoverText = STATIC_TEMPLATES.handover[conv.language];
+
+      await this.store.updateConversation(conv.id, {
+        status: "HANDED_OVER",
+        owner: "HUMAN",
+        handedOverAt: now,
+        handoverDueAt: null,
+        reminderDueAt: null,
+        lastBotMessageAt: now,
+      });
+
+      await this.store.createEvent({
+        shipmentId: conv.shipmentId,
+        conversationId: conv.id,
+        source: "ORCHESTRATOR",
+        eventType: "conversation.status_changed",
+        payloadJson: {
+          from: conv.status,
+          to: "HANDED_OVER",
+          reason: "silence_handover_after_reminder",
+        },
+      });
+
+      await this.store.createEvent({
+        shipmentId: conv.shipmentId,
+        conversationId: conv.id,
+        source: "ORCHESTRATOR",
+        eventType: "conversation.handover",
+        payloadJson: { reason: "silence_handover_after_reminder" },
+      });
+
+      const msg = await this.store.createMessage({
+        conversationId: conv.id,
+        role: "BOT",
+        content: handoverText,
+        redactedContent: maskForLlmAndLogs(handoverText),
+        language: conv.language,
+        intent: "handover",
+        metadataJson: { templateKey: "guard.handover" },
+      });
+
+      await this.store.createEvent({
+        shipmentId: conv.shipmentId,
+        conversationId: conv.id,
+        source: "CHAT",
+        eventType: "message.sent",
+        payloadJson: {
+          messageId: msg.id,
+          role: "BOT",
+          language: conv.language,
+          templateKey: "guard.handover",
+          redactedText: msg.redactedContent,
+        },
+      });
+
+      handedOver += 1;
+    }
+
+    return { remindersSent, handedOver };
+  }
+
+  /**
+   * Handles a customer message arriving from the unguessable web chat link (/chat/[token]).
+   */
+  async handleIncomingMessageByToken(params: {
+    accessToken: string;
+    text: string;
+  }): Promise<HandleMessageResult> {
+    const conv = await this.store.findConversationByAccessToken(
+      params.accessToken,
+    );
+    if (!conv) {
+      throw new OrchestratorNotFoundError("Conversation not found");
+    }
+    return this.handleIncomingMessage({
+      conversationId: conv.id,
+      text: params.text,
+    });
   }
 
   private resolveConversationApiKey(tmsApiKeyEnc: string | null): string {

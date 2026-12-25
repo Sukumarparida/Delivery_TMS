@@ -14,6 +14,8 @@ export type {
   OrchestratorOptions,
   StartConversationResult,
   HandleMessageResult,
+  PollOpenNdrsResult,
+  ReminderHandoverResult,
 } from "./service";
 
 export {

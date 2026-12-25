@@ -6,7 +6,7 @@ const STANDALONE_PINCODE_REGEX = /\b[1-9]\d{4,5}\b/g;
 const ADDRESS_PREFIX_CLAUSE_REGEX =
   /(?:(?:the\s+)?address\s+is\s+wrong\.?\s*(?:it\s+is)?|full\s+address\s*[:=-]|address\s+galat\s+hai\.?|new\s+address\s*[:=-]|पता\s+गलत\s+है[।.]?|முகவரி\s+தவறு\.)\s*[^.!?\n]+/gi;
 const STREET_ADDRESS_PATTERN_REGEX =
-  /\b(?:flat|house|plot|room|shop|apt|apartment|tower|block|floor|sector|lane|street|road|cross|main|extension|nagar|colony|enclave|vihar|marg|gali)\b\.?\s*[-#A-Za-z0-9/,\s]{2,80}/gi;
+  /\b(?:flat|house|plot|room|shop|apt|apartment|tower|block|floor|sector|lane|street|road|cross|extension|nagar|colony|enclave|vihar|marg|gali)\b\.?\s*[-#A-Za-z0-9/,\s]{2,80}|\b(?:\d+(?:st|nd|rd|th)\s+)?main\s+(?:road|street|rd|st|avenue|lane)\b[-#A-Za-z0-9/,\s]{0,60}/gi;
 const LANDMARK_CLAUSE_REGEX =
   /(?:near|opp(?:osite)?\.?|behind|beside|landmark\s*[:=-]?)\s+[A-Za-z0-9\s.'-]{2,40}|[A-Za-z0-9\s.'-]{2,40}\s+(?:ke\s+paas|के\s+पास|அருகில்)/gi;
 

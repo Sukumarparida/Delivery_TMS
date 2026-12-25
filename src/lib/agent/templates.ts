@@ -243,6 +243,12 @@ export const STATIC_TEMPLATES = {
     hi: "कृपया बताएं कि आप डिलीवरी रीशेड्यूल (तारीख और समय), पता अपडेट, प्रीपेड भुगतान या ऑर्डर वापसी चाहते हैं?",
     ta: "டெலிவரி தேதி/நேர மாற்றம், முகவரி புதுப்பிப்பு, ப்ரீபெய்ட் கட்டணம் அல்லது ஆர்டர் திருப்பி அனுப்புதல் — இதில் எது வேண்டும்?",
   },
+  reminder: {
+    en: "Quick reminder about your pending COD delivery: please reply with your preferred date/slot, updated address, prepaid switch, or return preference. Reply STOP to opt out.",
+    hinglish: "Aapki pending COD delivery ke liye ek chhota reminder: kripya apni pasand ki date/slot, naya address, prepaid switch ya return batayein. Opt out ke liye STOP likhein.",
+    hi: "आपकी लंबित COD डिलीवरी के लिए एक अनुस्मारक: कृपया अपनी पसंदीदा तारीख/समय, नया पता, प्रीपेड भुगतान या वापसी विकल्प बताएं। बंद करने के लिए STOP लिखें।",
+    ta: "உங்கள் நிலுவையிலுள்ள COD டெலிவரிக்கான நினைவூட்டல்: விருப்பத் தேதி/நேரம், புதிய முகவரி, ப்ரீபெய்ட் மாற்றம் அல்லது திருப்பி அனுப்புதல் குறித்துப் பதிலளிக்கவும். நிறுத்த STOP என அனுப்பவும்.",
+  },
 } as const;
 
 export function renderInvalidPincode(language: Language, badPincode: string): string {

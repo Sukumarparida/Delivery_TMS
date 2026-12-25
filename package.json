@@ -13,7 +13,9 @@
     "prisma:generate": "prisma generate",
     "prisma:validate": "prisma validate",
     "prisma:migrate": "prisma migrate dev",
-    "prisma:push": "prisma db push"
+    "prisma:push": "prisma db push",
+    "eval": "node --experimental-strip-types scripts/eval.ts",
+    "eval:gemini": "node --env-file=.env --experimental-strip-types scripts/eval.ts --provider=gemini"
   },
   "dependencies": {
     "@neon/config": "^1.19.0",
