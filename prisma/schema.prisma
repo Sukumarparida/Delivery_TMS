@@ -5,7 +5,7 @@ generator client {
 datasource db {
   provider  = "postgresql"
   url       = env("DATABASE_URL")
-  directUrl = env("DIRECT_URL")
+  directUrl = env("DATABASE_URL_UNPOOLED")
 }
 
 // ============================================================================
@@ -160,6 +160,9 @@ model Conversation {
 
   // Stores structured proposed action awaiting explicit customer confirmation
   pendingActionJson     Json?              @map("pending_action_json")
+
+  // Optional per-conversation TMS API key (AES-256-GCM encrypted; never plaintext or logged)
+  tmsApiKeyEnc          String?            @map("tms_api_key_enc")
 
   // Accumulated LLM cost in micro-INR (1 INR = 1,000,000 micro-INR)
   llmCostMicroInr       Int                @default(0) @map("llm_cost_micro_inr")

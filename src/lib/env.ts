@@ -3,7 +3,7 @@ import { z } from "zod";
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   DATABASE_URL: z.string().min(1).optional(),
-  DIRECT_URL: z.string().min(1).optional(),
+  DATABASE_URL_UNPOOLED: z.string().min(1).optional(),
   TMS_BASE_URL: z
     .string()
     .url()
@@ -15,8 +15,13 @@ const envSchema = z.object({
   PHONE_HASH_SECRET: z.string().min(1).default("dev-only-change-me"),
   WEBHOOK_SECRET: z.string().optional(),
   OPS_API_KEY: z.string().optional(),
+  // Orchestrator timing (configurable per discovery.md)
   REMINDER_DELAY_MINUTES: z.coerce.number().int().positive().default(60),
   HANDOVER_DELAY_MINUTES: z.coerce.number().int().positive().default(60),
+  ENABLE_EVAL_HOOKS: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform((v) => v === "true"),
   NEXT_PUBLIC_APP_URL: z.string().url().default("http://localhost:3000"),
 });
 
