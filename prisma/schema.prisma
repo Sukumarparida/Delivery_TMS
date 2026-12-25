@@ -1,0 +1,295 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ============================================================================
+// Enums aligned with data/ndr_events.jsonl, docs/discovery.md, and TMS docs
+// ============================================================================
+
+enum NdrReasonCode {
+  CUSTOMER_NOT_REACHABLE
+  ADDRESS_ISSUE
+  FUTURE_DELIVERY_REQUESTED
+  CUSTOMER_REFUSED
+  COD_NOT_READY
+}
+
+enum PaymentMode {
+  COD
+  PREPAID
+}
+
+enum Language {
+  en
+  hinglish
+  hi
+  ta
+}
+
+enum ConversationStatus {
+  PENDING_OUTREACH
+  ACTIVE
+  AWAITING_CONFIRMATION
+  REMINDED
+  HANDED_OVER
+  RESOLVED
+  OPTED_OUT
+  CLOSED_POLITELY
+}
+
+enum ConversationOwner {
+  BOT
+  HUMAN
+}
+
+enum MessageRole {
+  SYSTEM
+  BOT
+  CUSTOMER
+  AGENT
+}
+
+enum TmsWriteAction {
+  REATTEMPT
+  ADDRESS_UPDATE
+  PAYMENT_MODE_PREPAID
+  RTO
+  OPT_OUT
+}
+
+enum TmsWriteStatus {
+  PENDING
+  IN_PROGRESS
+  SUCCEEDED
+  FAILED
+  DEAD_LETTER
+}
+
+enum EventSource {
+  TMS_POLL
+  TMS_WEBHOOK
+  CHAT
+  ORCHESTRATOR
+  OPS
+  TMS_WRITE
+  OPT_OUT
+}
+
+// ============================================================================
+// Core Models
+// ============================================================================
+
+/// A failed-delivery (NDR) shipment synced from the Dellivery TMS.
+/// PII rule: customerPhone and address fields must NEVER be logged or sent to any LLM.
+model Shipment {
+  id                String        @id @default(cuid())
+  awb               String        @unique
+  ndrId             String        @unique @map("ndr_id")
+  brand             String
+  reasonCode        NdrReasonCode @map("reason_code")
+  courierRemark     String?       @map("courier_remark")
+  attemptNo         Int           @map("attempt_no")
+  attemptedAt       DateTime      @map("attempted_at")
+  paymentMode       PaymentMode   @default(COD) @map("payment_mode")
+  codAmount         Int           @map("cod_amount")
+
+  // Customer info (PII-sensitive: never pass phone to LLM or logs)
+  customerName      String        @map("customer_name")
+  customerPhone     String        @map("customer_phone")
+  customerPhoneHash String        @map("customer_phone_hash")
+  customerPhoneLast4 String       @map("customer_phone_last4")
+  preferredLanguage Language?     @map("preferred_language")
+
+  // Delivery address (PII-sensitive: parse replies with our own code, never send to LLM)
+  addressLine1      String        @map("address_line1")
+  addressLandmark   String?       @map("address_landmark")
+  addressCity       String        @map("address_city")
+  addressPincode    String        @map("address_pincode")
+
+  // Line items from NDR event: Array<{ sku: string, name: string, qty: number }>
+  itemsJson         Json          @map("items_json")
+
+  // Sync & rescue outcome tracking
+  tmsStatus         String        @default("open") @map("tms_status")
+  resolvedOutcome   String?       @map("resolved_outcome")
+  rescued           Boolean       @default(false)
+  resolvedAt        DateTime?     @map("resolved_at")
+  lastSyncedAt      DateTime?     @map("last_synced_at")
+
+  createdAt         DateTime      @default(now()) @map("created_at")
+  updatedAt         DateTime      @updatedAt @map("updated_at")
+
+  conversations     Conversation[]
+  events            Event[]
+  tmsWrites         TmsWrite[]
+
+  @@index([tmsStatus, reasonCode])
+  @@index([customerPhoneHash])
+  @@index([brand])
+  @@index([attemptedAt])
+  @@map("shipments")
+}
+
+/// One rescue conversation thread per NDR event.
+model Conversation {
+  id                    String             @id @default(cuid())
+  shipmentId            String             @map("shipment_id")
+  awb                   String
+  ndrId                 String             @unique @map("ndr_id")
+  accessToken           String             @unique @default(cuid()) @map("access_token")
+  status                ConversationStatus @default(PENDING_OUTREACH)
+  owner                 ConversationOwner  @default(BOT)
+  language              Language           @default(en)
+  assignedAgent         String?            @map("assigned_agent")
+
+  // Reminder & handover timers (1 hour each by default, configurable via env)
+  reminderCount         Int                @default(0) @map("reminder_count")
+  reminderDueAt         DateTime?          @map("reminder_due_at")
+  handoverDueAt         DateTime?          @map("handover_due_at")
+  firstMessagedAt       DateTime?          @map("first_messaged_at")
+  lastCustomerMessageAt DateTime?          @map("last_customer_message_at")
+  lastBotMessageAt      DateTime?          @map("last_bot_message_at")
+  handedOverAt          DateTime?          @map("handed_over_at")
+  closedAt              DateTime?          @map("closed_at")
+
+  // Stores structured proposed action awaiting explicit customer confirmation
+  pendingActionJson     Json?              @map("pending_action_json")
+
+  // Accumulated LLM cost in micro-INR (1 INR = 1,000,000 micro-INR)
+  llmCostMicroInr       Int                @default(0) @map("llm_cost_micro_inr")
+
+  createdAt             DateTime           @default(now()) @map("created_at")
+  updatedAt             DateTime           @updatedAt @map("updated_at")
+
+  shipment              Shipment           @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  messages              Message[]
+  events                Event[]
+  tmsWrites             TmsWrite[]
+
+  @@index([status, owner])
+  @@index([shipmentId])
+  @@index([awb])
+  @@index([reminderDueAt])
+  @@index([handoverDueAt])
+  @@map("conversations")
+}
+
+/// A single message in a rescue conversation.
+model Message {
+  id              String       @id @default(cuid())
+  conversationId  String       @map("conversation_id")
+  role            MessageRole
+  content         String
+  redactedContent String?      @map("redacted_content")
+  language        Language?
+  intent          String?
+  metadataJson    Json?        @map("metadata_json")
+  createdAt       DateTime     @default(now()) @map("created_at")
+
+  conversation    Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+/// Append-only audit timeline event for shipments and conversations.
+/// payloadJson must always be PII-redacted before persisting.
+model Event {
+  id             String        @id @default(cuid())
+  shipmentId     String?       @map("shipment_id")
+  conversationId String?       @map("conversation_id")
+  source         EventSource
+  eventType      String        @map("event_type")
+  dedupeKey      String?       @unique @map("dedupe_key")
+  payloadJson    Json          @map("payload_json")
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  shipment       Shipment?     @relation(fields: [shipmentId], references: [id], onDelete: SetNull)
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([shipmentId, createdAt])
+  @@index([conversationId, createdAt])
+  @@index([eventType, createdAt])
+  @@map("events")
+}
+
+/// Idempotent outbox ledger for writes back to the Dellivery TMS API.
+/// One idempotencyKey is generated per logical action and reused on EVERY retry.
+model TmsWrite {
+  id             String         @id @default(cuid())
+  shipmentId     String         @map("shipment_id")
+  conversationId String?        @map("conversation_id")
+  action         TmsWriteAction
+  idempotencyKey String         @unique @map("idempotency_key")
+  endpoint       String
+  requestPayload Json           @map("request_payload")
+  responseStatus Int?           @map("response_status")
+  responseBody   Json?          @map("response_body")
+  status         TmsWriteStatus @default(PENDING)
+  attempts       Int            @default(0)
+  lastError      String?        @map("last_error")
+  nextRetryAt    DateTime?      @map("next_retry_at")
+  completedAt    DateTime?      @map("completed_at")
+  createdAt      DateTime       @default(now()) @map("created_at")
+  updatedAt      DateTime       @updatedAt @map("updated_at")
+
+  shipment       Shipment       @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  conversation   Conversation?  @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([status, nextRetryAt])
+  @@index([shipmentId, action])
+  @@map("tms_writes")
+}
+
+/// Global STOP / opt-out registry applying across all brands on Dellivery.
+/// Stores HMAC hash of the phone number (never the raw phone number).
+model OptOut {
+  id          String    @id @default(cuid())
+  phoneHash   String    @unique @map("phone_hash")
+  phoneLast4  String?   @map("phone_last4")
+  sourceAwb   String?   @map("source_awb")
+  reason      String    @default("customer_stop")
+  tmsSyncedAt DateTime? @map("tms_synced_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@index([sourceAwb])
+  @@map("opt_outs")
+}
+
+// ============================================================================
+// TMS Rate Limiting (shared across serverless instances)
+// ============================================================================
+
+/// Per-API-key rate-limit coordination state.
+/// Stores only a SHA-256 hash of the API key — NEVER the raw key.
+model TmsRateLimitBucket {
+  keyHash      String             @id @map("key_hash")
+  blockedUntil DateTime?          @map("blocked_until")
+  activeWrites Int                @default(0) @map("active_writes")
+  lastWriteAt  DateTime?          @map("last_write_at")
+  updatedAt    DateTime           @updatedAt @map("updated_at")
+
+  slots        TmsRateLimitSlot[]
+
+  @@map("tms_rate_limit_buckets")
+}
+
+/// One row per outbound TMS request inside the sliding 60-second window.
+/// Enables exact cross-instance enforcement of the 30 req/min per-key limit.
+model TmsRateLimitSlot {
+  id        String             @id @default(cuid())
+  keyHash   String             @map("key_hash")
+  priority  String
+  createdAt DateTime           @default(now()) @map("created_at")
+
+  bucket    TmsRateLimitBucket @relation(fields: [keyHash], references: [keyHash], onDelete: Cascade)
+
+  @@index([keyHash, createdAt])
+  @@map("tms_rate_limit_slots")
+}
